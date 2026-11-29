@@ -127,6 +127,13 @@ enum ActionRunner {
         case .showStats:
             return outcome(true, StatsCenter.shared.report)
 
+        case .checkForUpdates:
+            guard !StorageLocation.isIsolatedRun else {
+                return outcome(false, "Update skipped — isolated run")
+            }
+            UpdateCenter.shared.checkForUpdates(userInitiated: true)
+            return outcome(true, "Checking for updates…")
+
         case .quit:
             guard !StorageLocation.isIsolatedRun else {
                 return outcome(false, "Quit skipped — isolated run")

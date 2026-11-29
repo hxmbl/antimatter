@@ -766,6 +766,9 @@ struct PaneEditor: NSViewRepresentable {
             case .showStats:
                 referenceViewManager.enter(textView, content: StatsCenter.shared.report)
                 return true
+            case .checkForUpdates:
+                UpdateCenter.shared.checkForUpdates(userInitiated: true)
+                return true
             case .showVariables:
                 referenceViewManager.enter(textView, content: IntentExecution.variablesReport(in: textView.string))
                 return true

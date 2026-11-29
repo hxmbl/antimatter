@@ -54,6 +54,7 @@ See [aggregates.md](aggregates.md) for arguments and `where`/`if` filters.
 | `.debug` | show diagnostics + event log |
 | `.stats` | show usage statistics |
 | `.version` | show the app version — `.version` → `.version = 1.5.31 (5)` |
+| `.update` | check GitHub releases and install the latest version if one is available |
 | `.translate` | translate the text before it into your system language — `Bonjour .translate` adds `Hello` on the next line |
 | `.exit` / `.quit` | quit Antimatter |
 | `.help` | show the full command reference |

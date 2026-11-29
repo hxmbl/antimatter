@@ -94,6 +94,10 @@ struct ActionRunnerTests {
         #expect(outcome.ok == true)
         #expect(outcome.message == ".version = \(AppVersion.text)")
         #expect(NoteStore.shared.activeNote.text == ".version = \(AppVersion.text)")
+
+        let update = ActionRunner.run(".update")
+        #expect(update.ok == false)
+        #expect(update.message == "Update skipped — isolated run")
     }
 
     @Test func quitIsDeferredUnderTest() {

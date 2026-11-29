@@ -225,7 +225,7 @@ struct AutoReactCompletionTests {
                      ".new", ".clear", ".switch", ".delete",
                       ".find", ".replace", ".paste", ".settings",
                      ".debug", ".stats", ".pomodoro", ".remind", ".reminder",
-                     ".version", ".translate"] {
+                     ".version", ".update", ".translate"] {
             #expect(completable.contains(name), "\(name) works but is not completable")
         }
     }
