@@ -767,6 +767,10 @@ struct PaneEditor: NSViewRepresentable {
                 referenceViewManager.enter(textView, content: StatsCenter.shared.report)
                 return true
             case .checkForUpdates:
+                guard !StorageLocation.isIsolatedRun else {
+                    NoticeCenter.shared.show("Update skipped — isolated run")
+                    return true
+                }
                 UpdateCenter.shared.checkForUpdates(userInitiated: true)
                 return true
             case .showVariables:

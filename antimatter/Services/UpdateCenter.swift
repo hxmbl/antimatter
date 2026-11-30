@@ -128,12 +128,12 @@ final class UpdateCenter {
 
         if let checksumAsset {
             let (checksumData, _) = try await session.data(for: authorizedRequest(url: checksumAsset.browserDownloadURL))
-            let expected = Self.parseSHA256(checksumData)
-            if let expected {
-                let actual = try Self.sha256(of: zipURL)
-                guard actual.lowercased() == expected.lowercased() else {
-                    throw UpdateError.checksumMismatch
-                }
+            guard let expected = Self.parseSHA256(checksumData) else {
+                throw UpdateError.checksumMismatch
+            }
+            let actual = try await Self.sha256(of: zipURL)
+            guard actual.lowercased() == expected.lowercased() else {
+                throw UpdateError.checksumMismatch
             }
         }
 
@@ -141,7 +141,7 @@ final class UpdateCenter {
         let tempDir = fm.temporaryDirectory.appendingPathComponent("antimatter-update-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
-        try Self.unzip(zipURL, to: tempDir)
+        try await Self.unzip(zipURL, to: tempDir)
         guard let app = try fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
             .first(where: { $0.pathExtension == "app" }) else {
             throw UpdateError.noReleaseAsset
@@ -150,17 +150,17 @@ final class UpdateCenter {
         let staged = fm.temporaryDirectory.appendingPathComponent("antimatter-update-staged-\(UUID().uuidString).app")
         if fm.fileExists(atPath: staged.path) { try? fm.removeItem(at: staged) }
         try fm.copyItem(at: app, to: staged)
-        Self.removeQuarantine(at: staged)
+        await Self.removeQuarantine(at: staged)
         try? fm.removeItem(at: tempDir)
 
-        try Self.install(stagedApp: staged, destination: bundleURL())
+        try await Self.install(stagedApp: staged, destination: bundleURL())
     }
 
     private func relaunchApp() {
         NSApplication.shared.terminate(nil)
     }
 
-    nonisolated static func install(stagedApp: URL, destination: URL) throws {
+    nonisolated static func install(stagedApp: URL, destination: URL) async throws {
         let fm = FileManager.default
         let parent = destination.deletingLastPathComponent()
         let backup = parent.appendingPathComponent(".\(destination.deletingPathExtension().lastPathComponent)-backup-\(UUID().uuidString).app")
@@ -173,38 +173,43 @@ final class UpdateCenter {
         rm -rf "$3"
         if ! mv "$2" "$3"; then
           rm -rf "$1"
-          rm -f "$0"
           exit 1
         fi
         if ! ditto "$1" "$2"; then
-          mv "$3" "$2.bak" || true
-          mv "$2.bak" "$2" || true
+          rm -rf "$2"
+          mv "$3" "$2" || true
           rm -rf "$1"
-          rm -f "$0"
           exit 1
         fi
         xattr -dr com.apple.quarantine "$2" >/dev/null 2>&1 || true
         rm -rf "$3"
         rm -rf "$1"
         open -n "$2"
-        rm -f "$0"
         """
         try contents.write(to: script, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [script.path, stagedApp.path, destination.path, backup.path]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-          let outputPipe = process.standardError as! Pipe
-          let output = String(outputPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "No error output"
-          throw UpdateError.installFailed("Update failed: \(output.trimmingCharacters(in: .whitespacesAndNewlines))")
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/bash")
+                process.arguments = [script.path, stagedApp.path, destination.path, backup.path]
+                let out = Pipe()
+                let err = Pipe()
+                process.standardOutput = out
+                process.standardError = err
+                try process.run()
+                process.waitUntilExit()
+                guard process.terminationStatus == 0 else {
+                    let output = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "No error output"
+                    throw UpdateError.installFailed("Update failed: \(output.trimmingCharacters(in: .whitespacesAndNewlines))")
+                }
+            }.value
+            try? fm.removeItem(at: script)
+        } catch {
+            try? fm.removeItem(at: script)
+            throw error
         }
-        try fm.removeItem(at: script)
     }
 
     private func authorizedRequest(url: URL) -> URLRequest {
@@ -246,45 +251,51 @@ final class UpdateCenter {
         return token.lowercased()
     }
 
-    nonisolated static func sha256(of url: URL) throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
-        process.arguments = ["-a", "256", url.path]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw UpdateError.installFailed("Couldn't verify update checksum.")
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard let hash = parseSHA256(data) else {
-            throw UpdateError.installFailed("Couldn't verify update checksum.")
-        }
-        return hash
+    nonisolated static func sha256(of url: URL) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+            process.arguments = ["-a", "256", url.path]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = Pipe()
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw UpdateError.installFailed("Couldn't verify update checksum.")
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            guard let hash = parseSHA256(data) else {
+                throw UpdateError.installFailed("Couldn't verify update checksum.")
+            }
+            return hash
+        }.value
     }
 
-    nonisolated private static func unzip(_ zipURL: URL, to directory: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = ["-x", "-k", zipURL.path, directory.path]
-        let err = Pipe()
-        process.standardError = err
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let message = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw UpdateError.installFailed(message?.isEmpty == false ? message! : "Couldn't extract update.")
-        }
+    nonisolated private static func unzip(_ zipURL: URL, to directory: URL) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            process.arguments = ["-x", "-k", zipURL.path, directory.path]
+            let err = Pipe()
+            process.standardError = err
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                let message = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                throw UpdateError.installFailed(message?.isEmpty == false ? message! : "Couldn't extract update.")
+            }
+        }.value
     }
 
-    nonisolated private static func removeQuarantine(at url: URL) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        process.arguments = ["-dr", "com.apple.quarantine", url.path]
-        try? process.run()
-        process.waitUntilExit()
+    nonisolated private static func removeQuarantine(at url: URL) async {
+        await Task.detached(priority: .utility) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            process.arguments = ["-dr", "com.apple.quarantine", url.path]
+            try? process.run()
+            process.waitUntilExit()
+        }.value
     }
 }
