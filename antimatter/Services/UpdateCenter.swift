@@ -177,7 +177,8 @@ final class UpdateCenter {
           exit 1
         fi
         if ! ditto "$1" "$2"; then
-          mv "$3" "$2" || true
+          mv "$3" "$2.bak" || true
+          mv "$2.bak" "$2" || true
           rm -rf "$1"
           rm -f "$0"
           exit 1
@@ -197,6 +198,13 @@ final class UpdateCenter {
         process.standardOutput = Pipe()
         process.standardError = Pipe()
         try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+          let outputPipe = process.standardError as! Pipe
+          let output = String(outputPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "No error output"
+          throw UpdateError.installFailed("Update failed: \(output.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        try fm.removeItem(at: script)
     }
 
     private func authorizedRequest(url: URL) -> URLRequest {
