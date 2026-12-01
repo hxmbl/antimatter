@@ -45,6 +45,7 @@ final class UpdateCenter {
         case invalidResponse
         case noReleaseAsset
         case checksumMismatch
+        case invalidArtifact(String)
         case installFailed(String)
 
         var errorDescription: String? {
@@ -53,6 +54,7 @@ final class UpdateCenter {
             case .invalidResponse: return "Couldn't read the latest release."
             case .noReleaseAsset: return "Latest release has no downloadable app."
             case .checksumMismatch: return "Downloaded update failed checksum verification."
+            case .invalidArtifact(let message): return message
             case .installFailed(let message): return message
             }
         }
@@ -118,7 +120,7 @@ final class UpdateCenter {
     }
 
     private func downloadAndInstall(release: Release, version: String) async throws {
-        guard let zipAsset = release.assets.first(where: { $0.name.hasSuffix(".zip") }) else {
+        guard let zipAsset = Self.preferredZipAsset(in: release.assets) else {
             throw UpdateError.noReleaseAsset
         }
         let checksumAsset = release.assets.first(where: { $0.name == zipAsset.name + ".sha256" })
@@ -142,18 +144,25 @@ final class UpdateCenter {
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         try await Self.unzip(zipURL, to: tempDir)
-        guard let app = try fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
-            .first(where: { $0.pathExtension == "app" }) else {
+        let apps = try fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "app" }
+        guard let app = Self.preferredAppBundle(in: apps, destination: bundleURL()) else {
             throw UpdateError.noReleaseAsset
         }
 
         let staged = fm.temporaryDirectory.appendingPathComponent("antimatter-update-staged-\(UUID().uuidString).app")
         if fm.fileExists(atPath: staged.path) { try? fm.removeItem(at: staged) }
         try fm.copyItem(at: app, to: staged)
-        await Self.removeQuarantine(at: staged)
         try? fm.removeItem(at: tempDir)
 
-        try await Self.install(stagedApp: staged, destination: bundleURL())
+        do {
+            try await Self.validateStagedApp(staged, destination: bundleURL())
+            await Self.removeQuarantine(at: staged)
+            try await Self.install(stagedApp: staged, destination: bundleURL())
+        } catch {
+            try? fm.removeItem(at: staged)
+            throw error
+        }
     }
 
     private func relaunchApp() {
@@ -182,9 +191,31 @@ final class UpdateCenter {
           exit 1
         fi
         xattr -dr com.apple.quarantine "$2" >/dev/null 2>&1 || true
+        if ! open -n "$2"; then
+          rm -rf "$2"
+          mv "$3" "$2" || true
+          rm -rf "$1"
+          exit 1
+        fi
+        # Keep the backup until the replacement is confirmed running. If launch
+        # fails, restore the previous app so a bad update cannot strand users.
+        app_exec="$2/Contents/MacOS/$(basename "$2" .app)"
+        launched=0
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+          sleep 1
+          if pgrep -f "$app_exec" >/dev/null 2>&1; then
+            launched=1
+            break
+          fi
+        done
+        if [ "$launched" -ne 1 ]; then
+          rm -rf "$2"
+          mv "$3" "$2" || true
+          rm -rf "$1"
+          exit 1
+        fi
         rm -rf "$3"
         rm -rf "$1"
-        open -n "$2"
         """
         try contents.write(to: script, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
@@ -286,6 +317,120 @@ final class UpdateCenter {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 throw UpdateError.installFailed(message?.isEmpty == false ? message! : "Couldn't extract update.")
             }
+        }.value
+    }
+
+    nonisolated static func preferredZipAsset(in assets: [Release.Asset]) -> Release.Asset? {
+        let zips = assets.filter { $0.name.lowercased().hasSuffix(".zip") }
+        if let exact = zips.first(where: { $0.name.lowercased().hasPrefix("antimatter-") }) {
+            return exact
+        }
+        if zips.count == 1 { return zips[0] }
+        return nil
+    }
+
+    nonisolated static func preferredAppBundle(in apps: [URL], destination: URL) -> URL? {
+        let expectedID = Bundle(url: destination)?.bundleIdentifier ?? "com-stormofthoughts.antimatter"
+        if let match = apps.first(where: { Bundle(url: $0)?.bundleIdentifier == expectedID }) {
+            return match
+        }
+        if let named = apps.first(where: { $0.deletingPathExtension().lastPathComponent == "Antimatter" }) {
+            return named
+        }
+        return apps.count == 1 ? apps[0] : nil
+    }
+
+    nonisolated static func validateStagedApp(_ stagedApp: URL, destination: URL) async throws {
+        let expectedID = Bundle(url: destination)?.bundleIdentifier ?? "com-stormofthoughts.antimatter"
+        guard let stagedBundle = Bundle(url: stagedApp),
+              let stagedID = stagedBundle.bundleIdentifier,
+              stagedID == expectedID else {
+            throw UpdateError.invalidArtifact("Update bundle identifier doesn't match the installed app.")
+        }
+
+        guard let executable = stagedBundle.executableURL else {
+            throw UpdateError.invalidArtifact("Update is missing its executable.")
+        }
+        try await validateExecutableCompatibility(executable)
+
+        try await validateCodeSignature(stagedApp: stagedApp, destination: destination)
+    }
+
+    nonisolated private static func validateExecutableCompatibility(_ executable: URL) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/lipo")
+            process.arguments = ["-archs", executable.path]
+            let out = Pipe()
+            let err = Pipe()
+            process.standardOutput = out
+            process.standardError = err
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw UpdateError.invalidArtifact("Couldn't verify update compatibility.")
+            }
+            let archs = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .split(whereSeparator: \.isWhitespace)
+                .map(String.init) ?? []
+            let supported = Set(archs)
+            #if arch(arm64)
+            let compatible = supported.contains("arm64")
+            #elseif arch(x86_64)
+            let compatible = supported.contains("x86_64")
+            #else
+            let compatible = !supported.isEmpty
+            #endif
+            guard compatible else {
+                throw UpdateError.invalidArtifact("Update isn't compatible with this Mac.")
+            }
+        }.value
+    }
+
+    nonisolated private static func validateCodeSignature(stagedApp: URL, destination: URL) async throws {
+        let expectedTeam = try await codeSigningTeamIdentifier(for: destination)
+        try await Task.detached(priority: .userInitiated) {
+            let verify = Process()
+            verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            verify.arguments = ["--verify", "--deep", "--strict", stagedApp.path]
+            let verifyErr = Pipe()
+            verify.standardError = verifyErr
+            verify.standardOutput = Pipe()
+            try verify.run()
+            verify.waitUntilExit()
+            guard verify.terminationStatus == 0 else {
+                let message = String(data: verifyErr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                throw UpdateError.invalidArtifact(message?.isEmpty == false ? "Update signature is invalid: \(message!)" : "Update signature is invalid.")
+            }
+        }.value
+
+        guard let expectedTeam else { return }
+        let stagedTeam = try await codeSigningTeamIdentifier(for: stagedApp)
+        guard stagedTeam == expectedTeam else {
+            throw UpdateError.invalidArtifact("Update signing team doesn't match the installed app.")
+        }
+    }
+
+    nonisolated private static func codeSigningTeamIdentifier(for url: URL) async throws -> String? {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            process.arguments = ["-dv", "--verbose=4", url.path]
+            let err = Pipe()
+            process.standardError = err
+            process.standardOutput = Pipe()
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return nil }
+            let output = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            for line in output.split(separator: "\n") {
+                if line.hasPrefix("TeamIdentifier=") {
+                    let value = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return value == "not set" ? nil : value
+                }
+            }
+            return nil
         }.value
     }
 
