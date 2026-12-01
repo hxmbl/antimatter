@@ -305,6 +305,15 @@ struct ReturnKeyActionTests {
         #expect(IntentExecution.completions(for: ".ver")?.contains(".version ") == true)
         // Without the dot it is an ordinary prose line.
         #expect(IntentExecution.action(forLine: "version", in: "") == .nothing)
+
+        if case .checkForUpdates = IntentExecution.action(forLine: ".update", in: "") {} else {
+            Issue.record(".update should check for updates")
+        }
+        #expect(IntentExecution.preview(forLine: ".update") == "⏎ checks for updates")
+        #expect(IntentExecution.helpText.contains(".update"))
+        #expect(IntentExecution.dotCommands.contains { $0.name == ".update" })
+        #expect(IntentExecution.completions(for: ".upd")?.contains(".update ") == true)
+        #expect(IntentExecution.action(forLine: "update", in: "") == .nothing)
     }
 
     @Test func exitAndQuitQuitTheApp() {
@@ -881,7 +890,7 @@ struct CommandRegistryTests {
     // MARK: One registry drives every surface
 
     @Test func completionVocabularyIsDerivedFromTheRegistry() {
-        #expect(IntentExecution.dotCommands.count == 38)
+        #expect(IntentExecution.dotCommands.count == 39)
         #expect(IntentExecution.dotCommands == IntentExecution.commandSpecs.flatMap(\.completions))
     }
 
@@ -926,6 +935,7 @@ struct CommandRegistryTests {
         #expect(!DeepLinkRouter.isSafeCommand(".clear"))
         #expect(!DeepLinkRouter.isSafeCommand(".delete"))
         #expect(!DeepLinkRouter.isSafeCommand(".export json"))
+        #expect(!DeepLinkRouter.isSafeCommand(".update"))
         // Aliases were never allowlisted; that is unchanged.
         #expect(!DeepLinkRouter.isSafeCommand(".total"))
         #expect(!DeepLinkRouter.isSafeCommand(".average"))

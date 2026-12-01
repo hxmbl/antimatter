@@ -544,6 +544,8 @@ nonisolated enum IntentExecution {
         case showDebug
         /// Expand `.stats` into the usage report.
         case showStats
+        /// Check for app updates and install when a newer release exists.
+        case checkForUpdates
         /// Expand `.vars` into the note's variable definitions.
         case showVariables
         /// Quit Antimatter cleanly (`.exit` / `.quit`).
@@ -1332,6 +1334,11 @@ nonisolated enum IntentExecution {
                     ? "⏎ \(trimmed) = \(AppVersion.text)"
                     : nil
             }
+        ),
+        exactSpec(
+            DotCommand(name: ".update", description: "check for updates and install the latest release", category: .searchSystem),
+            outcome: .checkForUpdates,
+            previewText: "⏎ checks for updates"
         ),
         exactSpec(
             DotCommand(name: ".vars", description: "list this note's :name = expression definitions", category: .utilities),
